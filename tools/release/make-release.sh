@@ -19,7 +19,7 @@
 #
 # 前置（须在 PATH 上；缺失会明确报错）：
 #   node + npm（Sarasa 构建）、ttfautohint、otf2ttf、otc2otf（AFDKO）、
-#   python3（须 import fontTools 成功；NF 合成/校验用 Pillow 做 raster）、zip/unzip、
+#   python3（须 import fontTools 成功；NF 合成/校验用 Pillow 做 raster）、zip、
 #   gh（仅发布时；须已 gh auth login）。
 #   可用环境变量 PYTHON 指定 python 解释器（默认 python3）。
 # =============================================================================
@@ -70,7 +70,7 @@ if [ "$SKIP_BUILD" = 0 ]; then
   need npm "building Sarasa"
   need ttfautohint "font hinting"; need otf2ttf "AFDKO"; need otc2otf "AFDKO"
 fi
-need zip "packaging licenses"; need unzip "verifying the license archive"
+need zip "packaging licenses"
 "$PYTHON" -c "import fontTools" 2>/dev/null || die "python 无 fontTools（PYTHON=$PYTHON；请 pip install fonttools）"
 "$PYTHON" -c "import PIL" 2>/dev/null || die "python 无 Pillow（NF 校验需 raster；请 pip install pillow）"
 [ "$NO_PUBLISH" = 1 ] || need gh "发布 Release（或加 --no-publish 试跑）"
@@ -81,8 +81,19 @@ say "定则一致性检查（AGENTS.md §7）"
 SFO="$(node -e "process.stdout.write(JSON.stringify(require('./config.json').subfamilyOrder))")"
 [ "$SFO" = '["SC","TC","J"]' ] || die "config.json subfamilyOrder=$SFO，应为 [\"SC\",\"TC\",\"J\"]（§7.1）"
 for f in tools/nerd/merge-nerd-icons.py tools/nerd/verify-nerd.py tools/nerd/nerd-manifest.json \
-         sources/nerd/SymbolsNerdFontMono-Regular.ttf sources/nerd/licenses/ATTRIBUTION.md; do
+         sources/nerd/SymbolsNerdFontMono-Regular.ttf; do
   [ -f "$f" ] || die "缺少 $f"
+done
+# Required license and notice files for the shipped sets in ATTRIBUTION.md.
+LICENSE_DIR="sources/nerd/licenses"
+REQUIRED_ICON_LICENSES=(
+  ATTRIBUTION.md Codicons-LICENSE.txt Devicons-LICENSE.txt FontAwesome-LICENSE.txt
+  FontAwesomeExtension-LICENCE.txt Octicons-LICENSE.txt Pomicons-LICENSE.txt
+  PowerlineExtraSymbols-LICENSE.txt PowerlineSymbols-LICENSE.txt SetiUI-LICENSE.md
+  WeatherIcons-README.md _shared-CC-BY-4.0.txt _shared-OFL-1.1.txt extraglyphs-Hack-LICENSE.md
+)
+for file in LICENSE "${REQUIRED_ICON_LICENSES[@]/#/$LICENSE_DIR/}"; do
+  [ -f "$file" ] && grep -q '[^[:space:]]' "$file" || die "Required license or notice is missing or empty: $file"
 done
 echo "  region=SC/TC/J、NF 工具/图标源/许可 齐全"
 
@@ -130,12 +141,38 @@ for i in "${!BASE_TTFS[@]}"; do
   cp "out/TTF/${BASE_TTFS[i]}" "$DIST/${BASE_TTFS[i]}"
   cp "out/TTF-NF/${BASE_TTFS[i]}" "$DIST/${NF_TTFS[i]}"
 done
-(cd sources/nerd/licenses && zip -Xqr "$ROOT/$DIST/$LICENSE_ZIP" .)
+(cd "$LICENSE_DIR" && zip -Xqr "$ROOT/$DIST/$LICENSE_ZIP" .)
 zip -Xqj "$DIST/$LICENSE_ZIP" LICENSE
-unzip -tqq "$DIST/$LICENSE_ZIP"
-unzip -p "$DIST/$LICENSE_ZIP" LICENSE | cmp -s LICENSE - || die "Archive LICENSE differs from the repository"
-unzip -p "$DIST/$LICENSE_ZIP" ATTRIBUTION.md | cmp -s sources/nerd/licenses/ATTRIBUTION.md - \
-  || die "Archive ATTRIBUTION.md differs from the repository"
+"$PYTHON" - "$DIST/$LICENSE_ZIP" "$LICENSE_DIR" "${REQUIRED_ICON_LICENSES[@]}" <<'PYTHON'
+from collections import Counter
+from pathlib import Path
+from sys import argv
+from zipfile import ZipFile
+
+archive_path, license_dir = map(Path, argv[1:3])
+required = {"LICENSE", *argv[3:]}
+files = {path.relative_to(license_dir).as_posix(): path
+         for path in license_dir.rglob("*") if path.is_file()}
+if "LICENSE" in files:
+    raise SystemExit("Icon license directory contains a conflicting root LICENSE")
+files["LICENSE"] = Path("LICENSE")
+missing_sources = sorted(required - files.keys())
+if missing_sources:
+    raise SystemExit(f"Required license or notice disappeared: {missing_sources}")
+expected = Counter(files.keys())
+with ZipFile(archive_path) as archive:
+    actual = Counter(info.filename for info in archive.infolist() if not info.is_dir())
+    if actual != expected:
+        missing = sorted((expected - actual).elements())
+        extra = sorted((actual - expected).elements())
+        raise SystemExit(f"License ZIP members differ: missing {missing}, unexpected or duplicate {extra}")
+    for name, source in sorted(files.items()):
+        content = source.read_bytes()
+        if name in required and not content.strip():
+            raise SystemExit(f"Required license or notice became empty: {name}")
+        if archive.read(name) != content:
+            raise SystemExit(f"License ZIP content differs from the repository: {name}")
+PYTHON
 
 HASHED_ASSETS=("${BASE_TTFS[@]}" "${NF_TTFS[@]}" "$LICENSE_ZIP")
 ASSETS=("${HASHED_ASSETS[@]}" "$CHECKSUMS")

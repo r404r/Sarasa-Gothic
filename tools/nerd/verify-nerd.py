@@ -52,28 +52,22 @@ def tbytes(font, tag):
     return font[tag].compile(font) if tag in font else None
 
 
-def glyph_equal(a, b, gids_a, gids_b):
-    if a.isComposite() != b.isComposite() or a.numberOfContours != b.numberOfContours:
+def glyph_equal(a, b, glyf_a, glyf_b):
+    if a.numberOfContours != b.numberOfContours:
         return False
     if a.isComposite():
-        if len(a.components) != len(b.components):
-            return False
-        for ca, cb in zip(a.components, b.components):
-            name_a, transform_a = ca.getComponentInfo()
-            name_b, transform_b = cb.getComponentInfo()
-            if gids_a[name_a] != gids_b[name_b] or transform_a != transform_b:
-                return False
-    else:
-        if getattr(a, "coordinates", []) != getattr(b, "coordinates", []):
-            return False
-        if getattr(a, "flags", []) != getattr(b, "flags", []):
-            return False
-        if getattr(a, "endPtsOfContours", []) != getattr(b, "endPtsOfContours", []):
-            return False
+        # The component encoding compares glyph IDs, geometry flags, XY or point
+        # arguments, transforms, and instructions even when cmap-derived names differ.
+        return a.compileComponents(glyf_a) == b.compileComponents(glyf_b)
+    if getattr(a, "coordinates", []) != getattr(b, "coordinates", []):
+        return False
+    if getattr(a, "flags", []) != getattr(b, "flags", []):
+        return False
+    if getattr(a, "endPtsOfContours", []) != getattr(b, "endPtsOfContours", []):
+        return False
     pa = a.program.getBytecode() if hasattr(a, "program") else b""
     pb = b.program.getBytecode() if hasattr(b, "program") else b""
     return pa == pb
-
 
 def cmap_tables(font):
     return {(t.platformID, t.platEncID, t.format, t.language): t for t in font["cmap"].tables}
@@ -191,6 +185,7 @@ def read_icon_bounds(manifest):
 def verify_icon_geometry(fi, fo, names, source_bounds, source_upm, gids_i, gids_o):
     # The built-in Powerline symbols can intentionally cross their cell edge.
     gi, go = fi.getGlyphSet(), fo.getGlyphSet()
+    glyf_i, glyf_o = fi["glyf"], fo["glyf"]
     ci, co = fi.getBestCmap() or {}, fo.getBestCmap() or {}
     changed = []
     for cp in POWERLINE_CODEPOINTS:
@@ -198,7 +193,7 @@ def verify_icon_geometry(fi, fo, names, source_bounds, source_upm, gids_i, gids_
             continue
         a, b = ci[cp], co.get(cp)
         if (gids_i[a] != gids_o.get(b) or
-                not glyph_equal(fi["glyf"][a], fo["glyf"][b], gids_i, gids_o) or
+                not glyph_equal(glyf_i[a], glyf_o[b], glyf_i, glyf_o) or
                 outline_bounds(gi, a) != outline_bounds(go, b)):
             changed.append(f"U+{cp:04X}")
     check("Existing Powerline outlines and bounds preserved", not changed, ", ".join(changed))
@@ -250,11 +245,11 @@ def verify_pair(fi, fo, source_bounds, source_upm):
     for tag in ("cvt ", "fpgm", "prep", "gasp"):
         check("① %s 逐字节相等" % tag.strip(), tbytes(fi, tag) == tbytes(fo, tag))
     gi, go = fi["glyf"], fo["glyf"]
-    mism = [a for a, b in zip(orig_order, out_order)
-            if not glyph_equal(gi[a], go[b], gids_i, gids_o)]
-    check("① 既有 %d glyph 轮廓/instruction 不变" % len(orig_order),
-          not mism and len(out_order) >= len(orig_order),
-          "%d changed e.g. %s" % (len(mism), mism[:3]))
+    changed_glyphs = [(gid, a) for gid, (a, b) in enumerate(zip(orig_order, out_order))
+                      if not glyph_equal(gi[a], go[b], gi, go)]
+    check("Original outlines, component flags and instructions preserved by glyph ID",
+          not changed_glyphs and len(out_order) >= len(orig_order),
+          f"{len(changed_glyphs)} changed (GID, base name), e.g. {changed_glyphs[:3]}")
 
     # ② 表结构
     ng = fo["maxp"].numGlyphs
