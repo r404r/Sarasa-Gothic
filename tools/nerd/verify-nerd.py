@@ -16,28 +16,27 @@ NF-T11：8 样式新增码位集/度量/数一致；SC-J 无漂移；Italic/BI �
 
 用法：verify-nerd.py <in_dir> <out_dir> <manifest.json>
 """
-import sys, json, os
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
 from fontTools.ttLib import TTFont
 from fontTools.pens.boundsPen import BoundsPen
 from fontTools.pens.recordingPen import RecordingPen
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import nerd_common as nc
 
-STYLES = ["Regular", "Italic", "Bold", "BoldItalic"]
+STYLES = ("Regular", "Italic", "Bold", "BoldItalic")
+REGIONS = ("SC", "TC", "J")
+ICON_SOURCE = Path(__file__).resolve().parents[2] / "sources/nerd/SymbolsNerdFontMono-Regular.ttf"
+REQUIRED_NAME_IDS = {1, 4, 6}
+RESERVED_NAME_IDS = {1, 2, 3, 4, 6, 16, 17, 18, 20, 21, 22, 25}
+LEGAL_NAME_IDS = {0, 13, 14}
+HAN_SAMPLES = (0x4E00, 0x4E2D, 0x65E5, 0x6C38)
+POWERLINE_CODEPOINTS = (*range(0xE0A0, 0xE0A4), *range(0xE0B0, 0xE0D8))
 
 
-def discover_regions(out_dir):
-    """从 out_dir 实际存在的产物发现 region（覆盖 SC/TC/J 全部，不写死）。"""
-    import glob as _g, re as _re
-    regs = set()
-    for p in _g.glob(os.path.join(out_dir, "SarasaTerm*-*.ttf")):
-        m = _re.match(r"SarasaTerm([A-Za-z]+)-(%s)$" % "|".join(STYLES),
-                      os.path.basename(p)[:-4])
-        if m:
-            regs.add(m.group(1))
-    # 稳定顺序：SC, TC, J 优先，其余按字母
-    order = {"SC": 0, "TC": 1, "J": 2}
-    return sorted(regs, key=lambda r: (order.get(r, 9), r))
 FAIL = []
 
 
@@ -53,14 +52,16 @@ def tbytes(font, tag):
     return font[tag].compile(font) if tag in font else None
 
 
-def glyph_equal(a, b):
+def glyph_equal(a, b, gids_a, gids_b):
     if a.isComposite() != b.isComposite() or a.numberOfContours != b.numberOfContours:
         return False
     if a.isComposite():
         if len(a.components) != len(b.components):
             return False
         for ca, cb in zip(a.components, b.components):
-            if ca.getComponentInfo() != cb.getComponentInfo():
+            name_a, transform_a = ca.getComponentInfo()
+            name_b, transform_b = cb.getComponentInfo()
+            if gids_a[name_a] != gids_b[name_b] or transform_a != transform_b:
                 return False
     else:
         if getattr(a, "coordinates", []) != getattr(b, "coordinates", []):
@@ -74,26 +75,185 @@ def glyph_equal(a, b):
     return pa == pb
 
 
-def usubs(font):
-    return {(t.platformID, t.platEncID, t.format): t.cmap
-            for t in font["cmap"].tables if t.format != 14}
+def cmap_tables(font):
+    return {(t.platformID, t.platEncID, t.format, t.language): t for t in font["cmap"].tables}
 
 
-def verify_pair(inp, outp, manifest):
-    fi = TTFont(inp, recalcTimestamp=False)
-    fo = TTFont(outp, recalcTimestamp=False)
-    add_cps = [e["cp"] for e in manifest["add"]]
-    cls = {e["cp"]: e["class"] for e in manifest["add"]}
-    orig_order = fi.getGlyphOrder()
-    best = fo.getBestCmap()
+def verify_cmap(fi, fo, names, gids_i, gids_o):
+    tables_i, tables_o = cmap_tables(fi), cmap_tables(fo)
+    check("cmap subtable signatures preserved",
+          tables_i.keys() == tables_o.keys()
+          and len(tables_i) == len(fi["cmap"].tables)
+          and len(tables_o) == len(fo["cmap"].tables))
+    remapped = []
+    uvs_ok = True
+    for key in sorted(tables_i.keys() & tables_o.keys()):
+        ti, to = tables_i[key], tables_o[key]
+        if ti.format == 14:
+            uvs_ok &= ti.compile(fi) == to.compile(fo)
+        elif ti.isUnicode():
+            for cp, original in ti.cmap.items():
+                if gids_i[original] != gids_o.get(to.cmap.get(cp)):
+                    remapped.append((key[:3], f"U+{cp:04X}"))
+                    break
+    check("Original Unicode cmap glyph IDs preserved", not remapped, str(remapped[:5]))
+    check("Unicode variation sequence subtables preserved", uvs_ok)
+
+    # Preserve the existing BMP/SMP placement and manifest coverage checks.
+    bmp_ok = smp_ok = True
+    new_cps = set()
+    for key, table in tables_o.items():
+        if table.format == 14:
+            continue
+        cmap = table.cmap
+        before = tables_i[key].cmap if key in tables_i else {}
+        new_cps.update(cmap.keys() - before.keys())
+        for cp, glyph in names.items():
+            if cp <= 0xFFFF and table.format in (4, 12):
+                bmp_ok &= cmap.get(cp) == glyph
+            if cp > 0xFFFF:
+                smp_ok &= cmap.get(cp) == glyph if table.format == 12 else cp not in cmap
+    check("Added BMP mappings agree in formats 4 and 12", bmp_ok)
+    check("Added supplementary mappings appear only in format 12", smp_ok)
+    check("Added cmap codepoints match the manifest", new_cps == names.keys(),
+          f"got {len(new_cps)}, expected {len(names)}")
+
+
+def verify_metrics(font, label, gids):
+    check(f"{label} units per em = {nc.DST_UPM}", font["head"].unitsPerEm == nc.DST_UPM)
+    best = font.getBestCmap() or {}
+    metrics = font["hmtx"].metrics
+
+    def advance(glyph):
+        return metrics[glyph][0] if gids.get(glyph, 0) and glyph in metrics else None
+
+    mappings = {(cp, glyph) for table in font["cmap"].tables
+                if table.isUnicode() and table.format != 14 for cp, glyph in table.cmap.items()
+                if 0x20 <= cp <= 0x7E or 0x4E00 <= cp <= 0x9FFF}
+    for description, required, lower, upper, width in (
+        ("printable ASCII", range(0x20, 0x7F), 0x20, 0x7E, nc.CELL),
+        ("Han", HAN_SAMPLES, 0x4E00, 0x9FFF, nc.DST_UPM),
+    ):
+        measured = {(cp, advance(best.get(cp))) for cp in required}
+        measured.update((cp, advance(glyph)) for cp, glyph in mappings if lower <= cp <= upper)
+        bad = sorted(f"U+{cp:04X}={value}" for cp, value in measured if value != width)
+        check(f"{label} {description} advance = {width}", not bad, ", ".join(bad[:8]))
+
+
+def verify_names(font, label):
+    present, invalid, reserved = set(), [], []
+    legal = []
+    for record in font["name"].names:
+        key = (record.nameID, record.platformID, record.platEncID, record.langID)
+        if record.nameID in LEGAL_NAME_IDS:
+            legal.append((*key, record.toBytes()))
+        if record.nameID not in RESERVED_NAME_IDS:
+            continue
+        try:
+            value = record.toUnicode()
+        except (UnicodeError, LookupError):
+            invalid.append(key)
+            continue
+        if value.strip():
+            present.add(record.nameID)
+        if "source" in value.casefold():
+            reserved.append(key)
+    missing = REQUIRED_NAME_IDS - present
+    check(f"{label} family, full and PostScript names exist and decode",
+          not (missing or invalid), f"missing IDs {sorted(missing)}, undecodable {invalid[:5]}")
+    check(f"{label} name records exclude reserved name Source", not reserved, str(reserved[:5]))
+    return sorted(legal)
+
+
+def outline_bounds(glyphs, name):
+    pen = BoundsPen(glyphs)
+    glyphs[name].draw(pen)
+    return pen.bounds
+
+
+def read_icon_bounds(manifest):
+    bounds, invalid = {}, []
+    with TTFont(ICON_SOURCE) as source:
+        cmap, glyphs = source.getBestCmap(), source.getGlyphSet()
+        for entry in manifest["add"]:
+            cp, name = entry["cp"], entry["src_glyph"]
+            icon_set = nc.allowed_set_of(cp)
+            if (cp in bounds or cmap.get(cp) != name or icon_set is None
+                    or entry["set"] != icon_set or entry["class"] != nc.classify(cp)):
+                invalid.append(f"U+{cp:04X}")
+                continue
+            bounds[cp] = outline_bounds(glyphs, name)
+        check("Manifest matches the fixed icon source and Powerline allowlist",
+              not invalid, ", ".join(invalid[:5]))
+        return bounds, source["head"].unitsPerEm
+
+
+def verify_icon_geometry(fi, fo, names, source_bounds, source_upm, gids_i, gids_o):
+    # The built-in Powerline symbols can intentionally cross their cell edge.
+    gi, go = fi.getGlyphSet(), fo.getGlyphSet()
+    ci, co = fi.getBestCmap() or {}, fo.getBestCmap() or {}
+    changed = []
+    for cp in POWERLINE_CODEPOINTS:
+        if cp not in ci:
+            continue
+        a, b = ci[cp], co.get(cp)
+        if (gids_i[a] != gids_o.get(b) or
+                not glyph_equal(fi["glyf"][a], fo["glyf"][b], gids_i, gids_o) or
+                outline_bounds(gi, a) != outline_bounds(go, b)):
+            changed.append(f"U+{cp:04X}")
+    check("Existing Powerline outlines and bounds preserved", not changed, ", ".join(changed))
+
+    normal, powerline, empty, vertical = [], [], [], []
+    for cp, glyph in names.items():
+        if glyph is None:
+            continue
+        source = source_bounds[cp]
+        target = outline_bounds(go, glyph)
+        if source is None or target is None:
+            if source != target:
+                empty.append(f"U+{cp:04X}")
+            continue
+        x0, y0, x1, y1 = target
+        if cp in nc.POWERLINE_CLASS:
+            scale = nc.CELL / source_upm
+            if abs(x0 - source[0] * scale) > 1 or abs(x1 - source[2] * scale) > 1:
+                powerline.append(f"U+{cp:04X} ({x0:g}, {x1:g})")
+            if y0 < -308 or y1 > 988:
+                vertical.append(f"U+{cp:04X} ({y0:g}, {y1:g})")
+        else:
+            if x0 < 0 or x1 > nc.CELL or abs((x0 + x1) / 2 - nc.CELL / 2) > 1:
+                normal.append(f"U+{cp:04X} ({x0:g}, {x1:g})")
+            if y0 < nc.NORMAL_VMIN - 1 or y1 > nc.NORMAL_VMAX + 1:
+                vertical.append(f"U+{cp:04X} ({y0:g}, {y1:g})")
+    check("Normal icon outlines stay inside and centered in the 0..500 cell",
+          not normal, ", ".join(normal[:5]))
+    check("Added Powerline bounds match the scaled source within one unit",
+          not powerline, ", ".join(powerline[:5]))
+    check("Empty icon outlines match fixed source placeholders", not empty, ", ".join(empty[:5]))
+    check("Icon outlines stay inside their vertical bounds", not vertical, ", ".join(vertical[:5]))
+
+
+def verify_pair(fi, fo, source_bounds, source_upm):
+    orig_order, out_order = fi.getGlyphOrder(), fo.getGlyphOrder()
+    gids_i, gids_o = fi.getReverseGlyphMap(), fo.getReverseGlyphMap()
+    best = fo.getBestCmap() or {}
+    add_cps = source_bounds.keys()
     names = {cp: best.get(cp) for cp in add_cps}
+    verify_metrics(fi, "Base", gids_i)
+    verify_metrics(fo, "NF", gids_o)
+    check("Copyright and license name records preserved",
+          verify_names(fi, "Base") == verify_names(fo, "NF"))
+    verify_cmap(fi, fo, names, gids_i, gids_o)
+    verify_icon_geometry(fi, fo, names, source_bounds, source_upm, gids_i, gids_o)
 
     # ① hinting
     for tag in ("cvt ", "fpgm", "prep", "gasp"):
         check("① %s 逐字节相等" % tag.strip(), tbytes(fi, tag) == tbytes(fo, tag))
     gi, go = fi["glyf"], fo["glyf"]
-    mism = [n for n in orig_order if not glyph_equal(gi[n], go[n])]
-    check("① 既有 %d glyph 轮廓/instruction 不变" % len(orig_order), not mism,
+    mism = [a for a, b in zip(orig_order, out_order)
+            if not glyph_equal(gi[a], go[b], gids_i, gids_o)]
+    check("① 既有 %d glyph 轮廓/instruction 不变" % len(orig_order),
+          not mism and len(out_order) >= len(orig_order),
           "%d changed e.g. %s" % (len(mism), mism[:3]))
 
     # ② 表结构
@@ -103,8 +263,9 @@ def verify_pair(inp, outp, manifest):
         counts.append(len(fo["vmtx"].metrics))
     check("② numGlyphs/glyphOrder/glyf/hmtx/vmtx 数一致", len(set(counts)) == 1, str(counts))
     check("② 新增 = 基座 + add", ng == len(orig_order) + len(add_cps))
-    check("② 新码位均可解析且指向新 GID",
-          all(names[cp] and fo.getGlyphID(names[cp]) >= len(orig_order) for cp in add_cps))
+    added_gids = {gids_o.get(name, -1) for name in names.values()}
+    check("Each added codepoint maps to a distinct new glyph ID",
+          len(added_gids) == len(add_cps) and all(gid >= len(orig_order) for gid in added_gids))
     check("② 新 glyph 均简单轮廓（无悬空 composite）",
           all(not fo["glyf"][names[cp]].isComposite() for cp in add_cps if names[cp]))
     new_dev = [t for t in ("hdmx", "LTSH", "VDMX", "DSIG") if t in fo and t not in fi]
@@ -126,7 +287,9 @@ def verify_pair(inp, outp, manifest):
 
     # ④ advance
     mi, mo = fi["hmtx"].metrics, fo["hmtx"].metrics
-    check("④ 既有 glyph advance 与基线逐一相等", all(mo[n][0] == mi[n][0] for n in orig_order))
+    check("④ 既有 glyph advance 与基线逐一相等",
+          len(out_order) >= len(orig_order)
+          and all(mi[a][0] == mo[b][0] for a, b in zip(orig_order, out_order)))
     new_adv = set(mo[names[cp]][0] for cp in add_cps if names[cp])
     check("④ 新增 advance 全部=500", new_adv == {nc.CELL}, "new adv=%s" % sorted(new_adv))
     base_advs = set(mi[n][0] for n in orig_order)
@@ -134,59 +297,12 @@ def verify_pair(inp, outp, manifest):
     check("④ 无 manifest 外新宽（⊆ 基线∪{500}）", all_out <= (base_advs | {nc.CELL}),
           "extra=%s" % sorted(all_out - base_advs - {nc.CELL}))
 
-    # ⑤ cmap
-    subs_o, subs_i = usubs(fo), usubs(fi)
-    check("⑤ cmap 子表签名不变", set(subs_o) == set(subs_i))
-    uvs_i = [t for t in fi["cmap"].tables if t.format == 14]
-    uvs_o = [t for t in fo["cmap"].tables if t.format == 14]
-    check("⑤ UVS(0,5,14) 未改",
-          len(uvs_i) == len(uvs_o) and all(a.compile(fi) == b.compile(fo)
-                                           for a, b in zip(uvs_i, uvs_o)))
-    bmp_ok = smp_ok = True
-    for cp in add_cps:
-        gn = names[cp]
-        for (p, e, fmt), cmap in subs_o.items():
-            if cp <= 0xFFFF and fmt in (4, 12):
-                bmp_ok &= (cmap.get(cp) == gn)
-            if cp > 0xFFFF:
-                if fmt == 12:
-                    smp_ok &= (cmap.get(cp) == gn)
-                if fmt == 4:
-                    smp_ok &= (cp not in cmap)
-    check("⑤ 新增 BMP 写 (0,3,4)+(3,1,4)+format12 一致", bmp_ok)
-    check("⑤ 新增 SMP 仅 format12 (0,4,12)+(3,10,12)", smp_ok)
-    new_cps = set()
-    for k, cmap in subs_o.items():
-        new_cps |= (set(cmap) - set(subs_i[k]))
-    check("⑤ 新增码位集 = manifest", new_cps == set(add_cps),
-          "got %d want %d" % (len(new_cps), len(add_cps)))
-
     # ⑦ layout
     for tag in ("GSUB", "GPOS", "GDEF"):
         if tag in fi or tag in fo:
             check("⑦ %s 与输入无差异" % tag, tbytes(fi, tag) == tbytes(fo, tag))
 
-    # ⑥ 几何 bbox 垂直边界
-    gs = fo.getGlyphSet()
-    bad = []
-    for cp in add_cps:
-        p = BoundsPen(gs)
-        try:
-            gs[names[cp]].draw(p)
-        except Exception:
-            continue
-        if p.bounds is None:
-            continue
-        y0, y1 = p.bounds[1], p.bounds[3]
-        if cls[cp] == "normal":
-            if y0 < nc.NORMAL_VMIN - 1 or y1 > nc.NORMAL_VMAX + 1:
-                bad.append((hex(cp), round(y0), round(y1)))
-        else:
-            if y0 < -308 or y1 > 988:
-                bad.append((hex(cp), round(y0), round(y1)))
-    check("⑥ 图标 bbox 垂直边界（普通∈[-215,965]/PL∈[-307,987]）", not bad, "越界 %s" % bad[:5])
-
-    return {cp: names[cp] for cp in add_cps}
+    return names
 
 
 def raster_freetype(outp, add_cps):
@@ -307,46 +423,53 @@ def _render_char(ft, ch):
 
 
 def main():
-    in_dir, out_dir, mpath = sys.argv[1:4]
-    manifest = json.load(open(mpath))
-    add_cps = [e["cp"] for e in manifest["add"]]
-    regions = discover_regions(out_dir)
-    files = ["SarasaTerm%s-%s" % (r, s) for r in regions for s in STYLES]
-    print("发现 region: %s → 验证 %d 款" % ("/".join(regions), len(files)))
-    # 覆盖完整性断言（闭合 Codex 终审 r2/r3 第 1 条稳健性）：
-    # ① 输入/输出 region 集必须**恰为** EXPECT_REGIONS（防「输入+输出同缺 TC 时只验 8 款仍成功」）；
-    # ② 文件总数必须**恰为** 期望值；③ 每 region×style 输入/输出文件都存在。
-    # 期望交付集：可用 --expect-regions 覆盖，默认 SC/TC/J。
-    EXPECT_REGIONS = set(
-        (sys.argv[sys.argv.index("--expect-regions") + 1].split(",")
-         if "--expect-regions" in sys.argv else ["SC", "TC", "J"]))
-    n_expect = len(EXPECT_REGIONS) * len(STYLES)
-    regions_in = discover_regions(in_dir)
-    check("覆盖：输出 region 集 == 期望 %s（实发现 %s）"
-          % (sorted(EXPECT_REGIONS), "/".join(regions)), set(regions) == EXPECT_REGIONS)
-    check("覆盖：输入 region 集 == 期望 %s（实发现 %s）"
-          % (sorted(EXPECT_REGIONS), "/".join(regions_in)), set(regions_in) == EXPECT_REGIONS)
-    check("覆盖：款数 == 期望 %d（实 %d）" % (n_expect, len(files)), len(files) == n_expect)
-    missing = [f for f in files
-               if not (os.path.exists(os.path.join(in_dir, f + ".ttf"))
-                       and os.path.exists(os.path.join(out_dir, f + ".ttf")))]
-    check("覆盖：%d 款(region×style) 输入/输出文件齐全" % len(files), not missing,
-          "缺失: %s" % missing[:6])
-    per_file = {}
-    for f in files:
-        print("\n=== %s ===" % f)
-        names = verify_pair(os.path.join(in_dir, f + ".ttf"),
-                            os.path.join(out_dir, f + ".ttf"), manifest)
-        raster_freetype(os.path.join(out_dir, f + ".ttf"), add_cps)
-        raster_existing(os.path.join(in_dir, f + ".ttf"), os.path.join(out_dir, f + ".ttf"))
-        per_file[f] = names
-    consistency(per_file, out_dir, files, regions)
-    print("\n==== 汇总 ====")
+    parser = argparse.ArgumentParser(description="Validate the base and Nerd Fonts TTFs.")
+    parser.add_argument("in_dir", type=Path)
+    parser.add_argument("out_dir", type=Path)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--expect-regions", type=lambda value: value.split(","), default=REGIONS)
+    args = parser.parse_args()
+    regions = args.expect_regions
+    if len(set(regions)) != len(regions) or not all(region.isalpha() for region in regions):
+        parser.error("--expect-regions requires distinct, nonempty region names")
+
+    files = [f"SarasaTerm{region}-{style}.ttf" for region in regions for style in STYLES]
+    expected = set(files)
+    for label, directory in (("Base", args.in_dir), ("NF", args.out_dir)):
+        found = {path.name for path in directory.glob("*.ttf") if path.is_file()}
+        missing, extra = sorted(expected - found), sorted(found - expected)
+        check(f"{label} TTF coverage matches the expected region/style matrix", expected == found,
+              f"missing: {', '.join(missing)}; unexpected: {', '.join(extra)}")
     if FAIL:
-        print("FAIL 项 (%d):" % len(FAIL), FAIL)
-        sys.exit(1)
-    print("全部自动门禁 PASS（FreeType/Linux 已过；macOS CoreText / Windows DirectWrite 待用户实测）")
+        return 1
+
+    with args.manifest.open(encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    source_bounds, source_upm = read_icon_bounds(manifest)
+    if FAIL:
+        return 1
+    per_file = {}
+    for filename in files:
+        print(f"\n=== {filename} ===")
+        inp, outp = args.in_dir / filename, args.out_dir / filename
+        with TTFont(inp, recalcTimestamp=False) as fi, TTFont(outp, recalcTimestamp=False) as fo:
+            names = verify_pair(fi, fo, source_bounds, source_upm)
+        # Preserve useful predicate diagnostics if an invalid pair cannot be rasterized.
+        if FAIL:
+            return 1
+        raster_freetype(outp, list(source_bounds))
+        raster_existing(inp, outp)
+        if FAIL:
+            return 1
+        per_file[filename.removesuffix(".ttf")] = names
+    consistency(per_file, args.out_dir, list(per_file), regions)
+    print("\n==== Summary ====")
+    if FAIL:
+        print(f"{len(FAIL)} checks failed:", FAIL)
+        return 1
+    print("All automated checks passed (FreeType/Linux).")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

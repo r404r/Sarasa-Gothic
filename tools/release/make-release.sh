@@ -19,7 +19,7 @@
 #
 # 前置（须在 PATH 上；缺失会明确报错）：
 #   node + npm（Sarasa 构建）、ttfautohint、otf2ttf、otc2otf（AFDKO）、
-#   python3（须 import fontTools 成功；NF 合成/校验用 Pillow 做 raster）、zip、
+#   python3（须 import fontTools 成功；NF 合成/校验用 Pillow 做 raster）、zip/unzip、
 #   gh（仅发布时；须已 gh auth login）。
 #   可用环境变量 PYTHON 指定 python 解释器（默认 python3）。
 # =============================================================================
@@ -33,6 +33,15 @@ cd "$ROOT"
 PYTHON="${PYTHON:-python3}"
 STYLES=(Regular Italic Bold BoldItalic)
 REGIONS=(SC TC J)
+BASE_TTFS=()
+NF_TTFS=()
+for region in "${REGIONS[@]}"; do
+  for style in "${STYLES[@]}"; do
+    BASE_TTFS+=("SarasaTerm${region}-${style}.ttf")
+    NF_TTFS+=("SarasaTerm${region}-NF-${style}.ttf")
+  done
+done
+shopt -s nullglob dotglob
 
 # ---- 解析参数 ----
 VERSION=""; TARGET="dev/main"; SKIP_BUILD=0; NO_PUBLISH=0; PRERELEASE=0; REPO=""
@@ -56,9 +65,12 @@ die(){ printf '\033[1;31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 # ---- 前置检查 ----
 say "前置检查"
 need(){ command -v "$1" >/dev/null 2>&1 || die "缺少 '$1'（$2）"; }
-need node "Sarasa 构建"; need npm "Sarasa 构建"
-need ttfautohint "字体 hinting/去hint"; need otf2ttf "AFDKO"; need otc2otf "AFDKO"
-need zip "打包许可"
+need node "checking release configuration"
+if [ "$SKIP_BUILD" = 0 ]; then
+  need npm "building Sarasa"
+  need ttfautohint "font hinting"; need otf2ttf "AFDKO"; need otc2otf "AFDKO"
+fi
+need zip "packaging licenses"; need unzip "verifying the license archive"
 "$PYTHON" -c "import fontTools" 2>/dev/null || die "python 无 fontTools（PYTHON=$PYTHON；请 pip install fonttools）"
 "$PYTHON" -c "import PIL" 2>/dev/null || die "python 无 Pillow（NF 校验需 raster；请 pip install pillow）"
 [ "$NO_PUBLISH" = 1 ] || need gh "发布 Release（或加 --no-publish 试跑）"
@@ -81,57 +93,89 @@ else
   say "Sarasa 主构建（npm run build ttf）—— 冷构建约数小时，缓存命中很快"
   npm run build ttf
 fi
-NHINT=$(ls out/TTF/SarasaTerm*.ttf 2>/dev/null | wc -l | tr -d ' ')
-[ "$NHINT" = 12 ] || die "out/TTF 应有 12 个 hinted，实为 $NHINT（先跑主构建或去掉 --skip-build）"
-echo "  out/TTF: 12 个 hinted (SC/TC/J × 4)"
+check_ttf_set() {
+  local directory="$1" name
+  local found=("$directory/"*.ttf)
+  for name in "${BASE_TTFS[@]}"; do
+    [ -f "$directory/$name" ] || die "Missing expected TTF: $directory/$name"
+  done
+  [ "${#found[@]}" -eq "${#BASE_TTFS[@]}" ] || die "Unexpected TTFs in $directory"
+}
+check_ttf_set out/TTF
+echo "  out/TTF: 12 base TTFs (SC/TC/J × 4 styles)"
 
-# ---- 2) Nerd 合成（12 NF，后处理，不进主构建）----
-say "Nerd 图标合成（fontTools 只补差集后处理 → out/TTF-NF/）"
+# Merge Nerd icons into the 12 hinted base TTFs.
+say "Adding Nerd icons to out/TTF-NF/"
 rm -rf out/TTF-NF; mkdir -p out/TTF-NF
-for f in out/TTF/SarasaTerm*.ttf; do
-  "$PYTHON" tools/nerd/merge-nerd-icons.py "$f" \
+for name in "${BASE_TTFS[@]}"; do
+  "$PYTHON" tools/nerd/merge-nerd-icons.py "out/TTF/$name" \
     sources/nerd/SymbolsNerdFontMono-Regular.ttf tools/nerd/nerd-manifest.json \
-    "out/TTF-NF/$(basename "$f")" >/dev/null
+    "out/TTF-NF/$name" >/dev/null
 done
-NNF=$(ls out/TTF-NF/*.ttf 2>/dev/null | wc -l | tr -d ' ')
-[ "$NNF" = 12 ] || die "out/TTF-NF 应有 12，实为 $NNF"
-echo "  out/TTF-NF: 12 个 NF"
+check_ttf_set out/TTF-NF
+echo "  out/TTF-NF: 12 NF TTFs"
 
 # ---- 3) 保真门禁（Linux/FreeType 自动，含 region 断言 + 负向语义）----
 say "自动门禁（verify-nerd.py，12 款 + 覆盖断言）"
 "$PYTHON" tools/nerd/verify-nerd.py out/TTF out/TTF-NF tools/nerd/nerd-manifest.json \
   || die "自动门禁 FAIL——中止发布（见上方 [FAIL] 项）"
 
-# ---- 4) 组装发布物 ----
-DIST="dist-release"; rm -rf "$DIST"; mkdir -p "$DIST"
-say "组装发布物 → $DIST/"
-cp out/TTF/SarasaTerm*.ttf "$DIST/"                                  # 12 非-NF（原名）
-for f in out/TTF-NF/SarasaTerm*.ttf; do                             # 12 NF（插 -NF-）
-  b="$(basename "$f" .ttf)"; region="${b#SarasaTerm}"; region="${region%%-*}"; style="${b##*-}"
-  cp "$f" "$DIST/SarasaTerm${region}-NF-${style}.ttf"
+# Package and verify the complete release asset set.
+DIST="dist-release"
+LICENSE_ZIP="Nerd-icon-licenses.zip"
+CHECKSUMS="SHA256SUMS.txt"
+rm -rf "$DIST"; mkdir -p "$DIST"
+say "Assembling release assets in $DIST/"
+for i in "${!BASE_TTFS[@]}"; do
+  cp "out/TTF/${BASE_TTFS[i]}" "$DIST/${BASE_TTFS[i]}"
+  cp "out/TTF-NF/${BASE_TTFS[i]}" "$DIST/${NF_TTFS[i]}"
 done
-( cd sources/nerd/licenses && zip -q -r "$OLDPWD/$DIST/Nerd-icon-licenses.zip" . )
-( cd "$DIST" && sha256sum ./*.ttf | sed 's| \./| |' | sort -k2 > SHA256SUMS.txt )
-NTTF=$(ls "$DIST"/*.ttf | wc -l | tr -d ' ')
-[ "$NTTF" = 24 ] || die "发布物应有 24 个 TTF，实为 $NTTF"
-echo "  $DIST: 24 TTF（12 非-NF + 12 NF）+ Nerd-icon-licenses.zip + SHA256SUMS.txt"
+(cd sources/nerd/licenses && zip -Xqr "$ROOT/$DIST/$LICENSE_ZIP" .)
+zip -Xqj "$DIST/$LICENSE_ZIP" LICENSE
+unzip -tqq "$DIST/$LICENSE_ZIP"
+unzip -p "$DIST/$LICENSE_ZIP" LICENSE | cmp -s LICENSE - || die "Archive LICENSE differs from the repository"
+unzip -p "$DIST/$LICENSE_ZIP" ATTRIBUTION.md | cmp -s sources/nerd/licenses/ATTRIBUTION.md - \
+  || die "Archive ATTRIBUTION.md differs from the repository"
+
+HASHED_ASSETS=("${BASE_TTFS[@]}" "${NF_TTFS[@]}" "$LICENSE_ZIP")
+ASSETS=("${HASHED_ASSETS[@]}" "$CHECKSUMS")
+(
+  cd "$DIST"
+  expected_hashes=$(printf '%s\n' "${HASHED_ASSETS[@]}" | LC_ALL=C sort)
+  sha256sum -- "${HASHED_ASSETS[@]}" | LC_ALL=C sort -k2 > "$CHECKSUMS"
+  actual_hashes=$(awk '{print $2}' "$CHECKSUMS")
+  [ "$actual_hashes" = "$expected_hashes" ] && [ "$(wc -l < "$CHECKSUMS")" -eq 25 ] \
+    || die "Expected 25 unique checksum entries for the TTFs and license ZIP"
+  sha256sum --strict --check "$CHECKSUMS"
+
+  expected_assets=$(printf '%s\n' "${ASSETS[@]}" | LC_ALL=C sort)
+  actual_assets=$(printf '%s\n' * | LC_ALL=C sort)
+  [ "$actual_assets" = "$expected_assets" ] || die "Release directory differs from the expected asset set"
+)
+echo "  $DIST: 26 assets (12 base TTFs, 12 NF TTFs, $LICENSE_ZIP, $CHECKSUMS)"
 
 # ---- 5) 发布 ----
-NOTES="$(cat <<EOF
-Sarasa Term **SC / TC / J** + 自建 Iosevka（l 带尾、1 带衬线，提升 l/1/I 可辨性）。提供**含 Nerd 图标**与**不含 Nerd 图标**两套。
+NOTES="$(cat <<'EOF'
+Sarasa Term **SC / TC / J** uses custom Iosevka Latin glyphs with a tailed lowercase l
+and a serifed numeral 1. Both font sets are hinted and each includes 12 TTFs.
 
-## 文件（各 12 hinted TTF，共 24）
-- 不含图标：\`SarasaTerm{SC,TC,J}-{Style}.ttf\`（family \`Sarasa Term SC/TC/J\`）
-- 含 Nerd 图标：\`SarasaTerm{SC,TC,J}-NF-{Style}.ttf\`（family \`Sarasa Term SC/TC/J NF\`）
-两套 family 名不同、可共存安装。Style = Regular/Italic/Bold/BoldItalic。
+- Base: `SarasaTerm{SC,TC,J}-{Style}.ttf`. Family: `Sarasa Term SC/TC/J`.
+- Nerd Fonts: `SarasaTerm{SC,TC,J}-NF-{Style}.ttf`. Family: `Sarasa Term SC/TC/J NF`.
 
-## Nerd 图标（Nerd Fonts v3.4.0）
-Font Awesome/Devicons/Codicons/Octicons/Weather/Seti-UI/FA Extension/Powerline Extra/Pomicons（不含 MDI——单字体 65535 字形硬限）。既有 hinting/中英 1:2/box-drawing 保真（自动门禁全绿）。
+The two families can be installed together. Styles: Regular, Italic, Bold and BoldItalic.
 
-## 许可
-字体 OFL 1.1；NF 版须随附 \`Nerd-icon-licenses.zip\`（含 ATTRIBUTION：Font Awesome/Codicons 的 CC BY 4.0 署名）。校验和见 \`SHA256SUMS.txt\`。
+## Nerd Fonts v3.4.0
 
-_由 tools/release/make-release.sh 依 AGENTS.md §7 定则产出。_
+Includes Font Awesome, Devicons, Codicons, Octicons, Weather Icons, Seti-UI,
+Font Awesome Extension, Powerline Extra and Pomicons. Material Design Icons
+exceed the available glyph budget.
+
+## Licenses and checksums
+
+The base font uses the SIL Open Font License 1.1. Keep `Nerd-icon-licenses.zip`
+with the Nerd Fonts variants. It contains the base license, icon licenses, and
+the CC BY 4.0 attribution for Font Awesome and Codicons. `SHA256SUMS.txt`
+covers all 24 TTFs and the license ZIP.
 EOF
 )"
 if [ "$NO_PUBLISH" = 1 ]; then
@@ -147,5 +191,5 @@ gh release view "$VERSION" -R "$REPO" >/dev/null 2>&1 \
 gh release create "$VERSION" -R "$REPO" "${FLAGS[@]}" \
   --title "Sarasa Term SC/TC/J · Iosevka l/1 + Nerd icons — $VERSION" \
   --notes "$NOTES" \
-  "$DIST"/*.ttf "$DIST/Nerd-icon-licenses.zip" "$DIST/SHA256SUMS.txt"
+  "${ASSETS[@]/#/$DIST/}"
 say "完成 → https://github.com/$REPO/releases/tag/$VERSION"
