@@ -5,7 +5,7 @@
 	"scripts": {
 		"lint": "biome check .",
 		"lint:fix": "biome check . --write",
-		"build": "verda -f verdafile.mjs",
+		"build": "node tools/hint/ttf-provenance.mjs --build",
 		"clean": "verda -f verdafile.mjs clean",
 		"full-clean": "verda -f verdafile.mjs full-clean",
 		"install": "node check-env.mjs && node tools/hint/compiler.mjs --apply"

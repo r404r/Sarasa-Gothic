@@ -7,7 +7,6 @@ import verda from "verda";
 import which from "which";
 
 import { verifyHintCompiler } from "./tools/hint/compiler.mjs";
-import { recordTtfProvenance, snapshotTtfInputs } from "./tools/hint/ttf-provenance.mjs";
 
 export const build = verda.create();
 const { task, file, oracle, phony, computed } = build.ruleTypes;
@@ -104,9 +103,7 @@ const Ttc = phony(`ttc`, async t => {
 
 const Ttf = phony(`ttf`, async t => {
 	await t.need(HintCompiler);
-	const before = await snapshotTtfInputs();
 	await t.need(TtfFontFiles`TTF`, TtfFontFiles`TTF-Unhinted`);
-	await recordTtfProvenance(before);
 });
 
 const CheckTtfAutoHintExists = oracle("oracle:check-ttfautohint-exists", async _target => {
