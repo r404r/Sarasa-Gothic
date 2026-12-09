@@ -11,7 +11,7 @@
 #   tools/release/make-release.sh [选项]
 #     --version VER    发布版本号（CalVer，默认=当天 YYYY.MM.DD）
 #     --target BR      release 目标分支（默认 dev/main）
-#     --skip-build     复用已有 out/TTF（跳过 ~数小时的 npm 主构建）
+#     --skip-build     复用通过来源核验的 out/TTF（跳过 npm 主构建）
 #     --no-publish     只构建/合成/校验/组装到 dist-release/，不创建 GitHub Release（试跑）
 #     --prerelease     标记为 pre-release（默认：正式版 latest、非 pre-release）
 #     --repo O/N       GitHub 仓库（默认取 origin 远端）
@@ -66,6 +66,7 @@ die(){ printf '\033[1;31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 say "前置检查"
 need(){ command -v "$1" >/dev/null 2>&1 || die "缺少 '$1'（$2）"; }
 need node "checking release configuration"
+node tools/hint/compiler.mjs --check
 if [ "$SKIP_BUILD" = 0 ]; then
   need npm "building Sarasa"
   need ttfautohint "font hinting"; need otf2ttf "AFDKO"; need otc2otf "AFDKO"
@@ -99,11 +100,12 @@ echo "  region=SC/TC/J、NF 工具/图标源/许可 齐全"
 
 # ---- 1) Sarasa 主构建（12 非-NF）----
 if [ "$SKIP_BUILD" = 1 ]; then
-  say "跳过主构建（--skip-build），复用 out/TTF"
+  say "Verify saved TTF build provenance (--skip-build)"
 else
   say "Sarasa 主构建（npm run build ttf）—— 冷构建约数小时，缓存命中很快"
   npm run build ttf
 fi
+node tools/hint/ttf-provenance.mjs
 check_ttf_set() {
   local directory="$1" name
   local found=("$directory/"*.ttf)

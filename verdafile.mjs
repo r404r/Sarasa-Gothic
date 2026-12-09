@@ -6,6 +6,9 @@ import fs from "fs-extra";
 import verda from "verda";
 import which from "which";
 
+import { verifyHintCompiler } from "./tools/hint/compiler.mjs";
+import { recordTtfProvenance, snapshotTtfInputs } from "./tools/hint/ttf-provenance.mjs";
+
 export const build = verda.create();
 const { task, file, oracle, phony, computed } = build.ruleTypes;
 const { de, fu } = build.rules;
@@ -31,6 +34,13 @@ const TTC_BUNDLE = [
 	`node_modules/otb-ttc-bundle/bin/otb-ttc-bundle`,
 ];
 const Chlorophytum = [NODEJS, `node_modules/@chlorophytum/cli/bin/_startup`];
+const Instruct = [
+	NODEJS,
+	`--max-old-space-size=${Math.floor(os.totalmem() / 1048576)}`,
+	`--expose-gc`,
+	`tools/hint/compiler.mjs`,
+];
+const HintCompiler = oracle("hint-compiler-sha256", async () => verifyHintCompiler().patched);
 
 build.setJournal(`${BUILD}/.verda-build-journal`);
 build.setSelfTracking();
@@ -93,7 +103,10 @@ const Ttc = phony(`ttc`, async t => {
 });
 
 const Ttf = phony(`ttf`, async t => {
+	await t.need(HintCompiler);
+	const before = await snapshotTtfInputs();
 	await t.need(TtfFontFiles`TTF`, TtfFontFiles`TTF-Unhinted`);
+	await recordTtfProvenance(before);
 });
 
 const CheckTtfAutoHintExists = oracle("oracle:check-ttfautohint-exists", async _target => {
@@ -505,11 +518,12 @@ const GroupInstr = task.make(
 	async (t, weight) => {
 		const [config, hintCfg] = await t.need(Config, fu`hcfg/${weight}.json`);
 		const hd = HintingDeps(config, weight);
+		await t.need(HintCompiler);
 		await t.need(GroupHintDependent(weight));
 		await t.need(hd.pass1Results, hd.haniResults, hd.hangResults);
 
 		await run(
-			Chlorophytum,
+			Instruct,
 			`instruct`,
 			[`-c`, hintCfg.full],
 			hd.pass1Params,

@@ -8,7 +8,7 @@
 		"build": "verda -f verdafile.mjs",
 		"clean": "verda -f verdafile.mjs clean",
 		"full-clean": "verda -f verdafile.mjs full-clean",
-		"install": "node check-env.mjs"
+		"install": "node check-env.mjs && node tools/hint/compiler.mjs --apply"
 	},
 	"dependencies": {
 		"@chlorophytum/cli": "^0.50.0",

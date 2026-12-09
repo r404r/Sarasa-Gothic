@@ -1,0 +1,4 @@
+{
+  "before": "    const glyphList = await store.listGlyphs();",
+  "after": "    const glyphList = Array.from(await store.listGlyphs()).sort();"
+}
