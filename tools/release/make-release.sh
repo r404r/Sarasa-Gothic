@@ -10,7 +10,7 @@
 # 用法：
 #   tools/release/make-release.sh [选项]
 #     --version VER    发布版本号（CalVer，默认=当天 YYYY.MM.DD）
-#     --target BR      release 目标分支（默认 dev/main）
+#     --target REF     Assert a local Git ref or full SHA matches the built commit (default: HEAD)
 #     --skip-build     复用通过来源核验的 out/TTF（跳过 npm 主构建）
 #     --no-publish     只构建/合成/校验/组装到 dist-release/，不创建 GitHub Release（试跑）
 #     --prerelease     标记为 pre-release（默认：正式版 latest、非 pre-release）
@@ -44,11 +44,11 @@ done
 shopt -s nullglob dotglob
 
 # ---- 解析参数 ----
-VERSION=""; TARGET="dev/main"; SKIP_BUILD=0; NO_PUBLISH=0; PRERELEASE=0; REPO=""
+VERSION=""; TARGET=""; SKIP_BUILD=0; NO_PUBLISH=0; PRERELEASE=0; REPO=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) VERSION="$2"; shift 2;;
-    --target) TARGET="$2"; shift 2;;
+    --target) TARGET="${2:?--target requires a Git ref or full SHA}"; shift 2;;
     --skip-build) SKIP_BUILD=1; shift;;
     --no-publish) NO_PUBLISH=1; shift;;
     --prerelease) PRERELEASE=1; shift;;
@@ -67,6 +67,19 @@ say "前置检查"
 need(){ command -v "$1" >/dev/null 2>&1 || die "缺少 '$1'（$2）"; }
 need node "checking release configuration"
 node tools/hint/compiler.mjs --check
+if [ "$NO_PUBLISH" = 0 ]; then
+  CANDIDATE="$(node tools/hint/ttf-provenance.mjs --release-candidate "$TARGET")"
+  git check-ref-format "refs/tags/$VERSION" || die "Invalid release tag: $VERSION"
+  if [ -z "$REPO" ]; then
+    ORIGIN="$(git config --get remote.origin.url)" || die "Set a GitHub origin or pass --repo OWNER/REPO"
+    [[ "$ORIGIN" =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)$ ]] \
+      || die "Set a GitHub origin or pass --repo OWNER/REPO"
+    REPO="${BASH_REMATCH[2]%.git}"
+  fi
+  REPO="${REPO#github.com/}"
+  [[ "$REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ && "${REPO##*/}" != "." && "${REPO##*/}" != ".." ]] \
+    || die "Expected a GitHub repository as OWNER/REPO"
+fi
 if [ "$SKIP_BUILD" = 0 ]; then
   need npm "building Sarasa"
   need ttfautohint "font hinting"; need otf2ttf "AFDKO"; need otc2otf "AFDKO"
@@ -121,7 +134,7 @@ echo "  out/TTF: 12 base TTFs (SC/TC/J × 4 styles)"
 say "Adding Nerd icons to out/TTF-NF/"
 rm -rf out/TTF-NF; mkdir -p out/TTF-NF
 for name in "${BASE_TTFS[@]}"; do
-  "$PYTHON" tools/nerd/merge-nerd-icons.py "out/TTF/$name" \
+  "$PYTHON" -B tools/nerd/merge-nerd-icons.py "out/TTF/$name" \
     sources/nerd/SymbolsNerdFontMono-Regular.ttf tools/nerd/nerd-manifest.json \
     "out/TTF-NF/$name" >/dev/null
 done
@@ -130,7 +143,7 @@ echo "  out/TTF-NF: 12 NF TTFs"
 
 # ---- 3) 保真门禁（Linux/FreeType 自动，含 region 断言 + 负向语义）----
 say "自动门禁（verify-nerd.py，12 款 + 覆盖断言）"
-"$PYTHON" tools/nerd/verify-nerd.py out/TTF out/TTF-NF tools/nerd/nerd-manifest.json \
+"$PYTHON" -B tools/nerd/verify-nerd.py out/TTF out/TTF-NF tools/nerd/nerd-manifest.json \
   || die "自动门禁 FAIL——中止发布（见上方 [FAIL] 项）"
 
 # Package and verify the complete release asset set.
@@ -222,13 +235,31 @@ if [ "$NO_PUBLISH" = 1 ]; then
   echo "  如需发布：$0 --version $VERSION${REPO:+ --repo $REPO}"
   exit 0
 fi
-[ -n "$REPO" ] || REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
-FLAGS=(--target "$TARGET"); [ "$PRERELEASE" = 1 ] && FLAGS+=(--prerelease) || FLAGS+=(--latest)
-say "创建 GitHub Release：$VERSION（$REPO，target $TARGET，$([ "$PRERELEASE" = 1 ] && echo pre-release || echo latest)）"
-gh release view "$VERSION" -R "$REPO" >/dev/null 2>&1 \
-  && die "tag $VERSION 已存在——换 --version 或先删旧 release"
-gh release create "$VERSION" -R "$REPO" "${FLAGS[@]}" \
+VERIFIED="$(node tools/hint/ttf-provenance.mjs --publish "$TARGET")"
+[ "$VERIFIED" = "$CANDIDATE" ] || die "The release candidate changed during packaging"
+echo "  Verified release assets were built from $CANDIDATE"
+
+# --target only controls automatic tag creation. Require a new tag and release.
+gh_api(){ gh api --hostname github.com "$@"; }
+REMOTE_REPO="$(gh_api "repos/$REPO" --jq '.full_name')" || die "Could not verify the release repository"
+[ "$REMOTE_REPO" = "$REPO" ] || die "GitHub resolved a different repository; use its canonical name"
+REMOTE_COMMIT="$(gh_api "repos/$REPO/git/commits/$CANDIDATE" --jq '.sha')" \
+  || die "Could not verify candidate $CANDIDATE in $REPO"
+[ "$REMOTE_COMMIT" = "$CANDIDATE" ] || die "GitHub did not resolve the verified candidate"
+RELEASE_TAGS="$(gh_api "repos/$REPO/releases?per_page=100" --paginate \
+  --jq 'if type == "array" then .[] | (.tag_name // error("Missing release tag name")) else error("Expected a release list") end')" \
+  || die "Could not verify whether release $VERSION exists"
+if grep -Fxq -- "$VERSION" <<< "$RELEASE_TAGS"; then die "Release $VERSION already exists"; fi
+ENCODED_TAG="$(node -p 'encodeURIComponent(process.argv[1])' -- "$VERSION")"
+TAG_REFS="$(gh_api "repos/$REPO/git/matching-refs/tags/$ENCODED_TAG" \
+  --jq 'if type == "array" then .[] | (.ref // error("Missing Git ref")) else error("Expected a ref list") end')" \
+  || die "Could not verify whether tag $VERSION exists"
+if grep -Fxq -- "refs/tags/$VERSION" <<< "$TAG_REFS"; then die "Tag $VERSION already exists"; fi
+
+FLAGS=(--target "$CANDIDATE"); [ "$PRERELEASE" = 1 ] && FLAGS+=(--prerelease) || FLAGS+=(--latest)
+say "创建 GitHub Release：$VERSION（$REPO，target $CANDIDATE，$([ "$PRERELEASE" = 1 ] && echo pre-release || echo latest)）"
+gh release create -R "github.com/$REPO" "${FLAGS[@]}" \
   --title "Sarasa Term SC/TC/J · Iosevka l/1 + Nerd icons — $VERSION" \
   --notes "$NOTES" \
-  "${ASSETS[@]/#/$DIST/}"
+  -- "$VERSION" "${ASSETS[@]/#/$DIST/}"
 say "完成 → https://github.com/$REPO/releases/tag/$VERSION"

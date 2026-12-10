@@ -36,6 +36,15 @@ const sourceFiles = [
 	"package-lock.json",
 	"verdafile.mjs",
 ];
+const releaseInputs = [
+	...sourceFiles,
+	...sourceDirs,
+	"check-env.mjs",
+	"LICENSE",
+	"tools/nerd",
+	"tools/release",
+];
+const fullCommit = /^[0-9a-f]{40}$/;
 
 async function optional(operation) {
 	try {
@@ -46,10 +55,78 @@ async function optional(operation) {
 	}
 }
 
-async function fileDigest(file) {
-	const digest = createHash("sha256");
+async function fileDigest(file, digest = createHash("sha256")) {
 	for await (const chunk of createReadStream(file)) digest.update(chunk);
 	return digest.digest("hex");
+}
+
+function git(...args) {
+	return execFileSync("git", ["--no-replace-objects", ...args], { cwd: root, encoding: "utf8" });
+}
+
+async function checkoutCandidate() {
+	const checkout = await optional(() => lstat(path.join(root, ".git")));
+	if (!checkout) return null;
+	if (
+		git("rev-parse", "--is-inside-work-tree").trim() !== "true" ||
+		(await realpath(git("rev-parse", "--show-toplevel").trim())) !== (await realpath(root))
+	) {
+		throw new Error("Expected a Git worktree rooted at this checkout");
+	}
+	const candidate = git("rev-parse", "--verify", "HEAD^{commit}").trim();
+	if (!fullCommit.test(candidate)) throw new Error("Expected a full GitHub commit SHA");
+	return candidate;
+}
+
+async function verifyReleaseCandidate(target) {
+	const candidate = await checkoutCandidate();
+	if (!candidate) throw new Error("Publishing requires a Git worktree and a full candidate SHA");
+	if (target === "HEAD") {
+		target = candidate;
+	} else if (target && !fullCommit.test(target)) {
+		const ref = git(
+			"rev-parse",
+			"--verify",
+			"--symbolic-full-name",
+			"--end-of-options",
+			target,
+		).trim();
+		if (!ref.startsWith("refs/")) throw new Error(`Expected an unambiguous Git ref: ${target}`);
+		target = git("rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`).trim();
+	}
+	if (target && target !== candidate)
+		throw new Error(`Release target does not match candidate ${candidate}`);
+
+	const committed = new Map();
+	for (const entry of git("ls-tree", "-r", "-z", candidate, "--", ...releaseInputs).split("\0")) {
+		if (!entry) continue;
+		const tab = entry.indexOf("\t");
+		const [mode, type, oid] = entry.slice(0, tab).split(" ");
+		if (type !== "blob" || !["100644", "100755"].includes(mode)) {
+			throw new Error(`Unsupported committed release input: ${entry.slice(tab + 1)}`);
+		}
+		committed.set(entry.slice(tab + 1), { mode, oid });
+	}
+	// Include ignored files, such as an uncommitted config.private.json.
+	for (const file of git("ls-files", "-z", "--cached", "--others", "--", ...releaseInputs).split(
+		"\0",
+	)) {
+		if (file && !committed.has(file))
+			throw new Error(`Release input is absent from ${candidate}: ${file}`);
+	}
+	// Compare raw worktree bytes. Index flags and clean filters can hide differences from git status.
+	for (const [file, { mode, oid }] of committed) {
+		const absolute = path.join(root, file);
+		const stats = await optional(() => lstat(absolute));
+		if (!stats?.isFile() || Boolean(stats.mode & 0o100) !== (mode === "100755")) {
+			throw new Error(`Release input differs from ${candidate}: ${file}`);
+		}
+		const digest = createHash("sha1").update(`blob ${stats.size}\0`);
+		if ((await fileDigest(absolute, digest)) !== oid) {
+			throw new Error(`Release input differs from ${candidate}: ${file}`);
+		}
+	}
+	return candidate;
 }
 
 async function treeDigest(paths, exclusions = new Set(), dependencyLinks = false) {
@@ -81,10 +158,7 @@ async function treeDigest(paths, exclusions = new Set(), dependencyLinks = false
 
 async function snapshotInputs() {
 	const compiler = verifyHintCompiler();
-	const checkout = await optional(() => lstat(path.join(root, ".git")));
-	const candidate = checkout
-		? execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
-		: null;
+	const candidate = await checkoutCandidate();
 	const tools = {};
 	for (const name of ["node", "ttfautohint", "otc2otf", "otf2ttf"]) {
 		// Resolve actual tools without recording npm's process-specific PATH prefix.
@@ -246,15 +320,26 @@ async function runBuild(args) {
 }
 
 try {
-	if (process.argv[2] === "--build") {
+	const mode = process.argv[2];
+	if (mode === "--build") {
 		await runBuild(process.argv.slice(3));
+	} else if (mode === "--release-candidate") {
+		console.log(await verifyReleaseCandidate(process.argv[3]));
 	} else {
 		await withBuildLock(async () => {
+			const candidate =
+				mode === "--publish" ? await verifyReleaseCandidate(process.argv[3]) : null;
 			const current = await snapshotInputs();
 			await verifyCache(current, true);
-			console.log(
-				`Verified TTF build provenance for ${current.candidate ?? "source archive"}, compiler ${current.compiler}`,
-			);
+			if (candidate) {
+				if (candidate !== current.candidate)
+					throw new Error("The release candidate changed during verification");
+				console.log(candidate);
+			} else {
+				console.log(
+					`Verified TTF build provenance for ${current.candidate ?? "source archive"}, compiler ${current.compiler}`,
+				);
+			}
 		});
 	}
 } catch (error) {
